@@ -1,0 +1,8 @@
+{
+  "debug": true,
+  "bridgeWsUrl": "ws://host:8765/ws/downstream",
+  "appId": "opencode_main",
+  "appSecret": "xxxxxxx",
+  "openCodeUsername": "opencode",
+  "openCodePassword": ""
+}
