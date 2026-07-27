@@ -1,0 +1,1 @@
+# bridge-opencode-plugin
