@@ -10,21 +10,55 @@ export default Plugin.define({
     const LOG = join(pluginDir, 'ilink-bridge.log')
     const log = (m: string) => { const l = `[${new Date().toISOString()}] ${m}`; console.log(l); try { appendFileSync(LOG, l + "\n") } catch {} }
 
+    const G = globalThis as any
+    const GK = '__ilink_bridge_owned__'
+    if (G[GK]) { log(`DUP SETUP: singleton already running, skip this instance`); return async () => {} }
+    G[GK] = true
+
     try {
       const cp = join(pluginDir, 'ilink-bridge-plugin.json')
       let c: any = {}; try { if (existsSync(cp)) c = JSON.parse(readFileSync(cp, 'utf-8')) } catch {}
 
-      const SU = String(ctx.serverUrl || 'http://127.0.0.1:4096'), BU = SU.replace(/\/$/, '')
-      const pw = (typeof process !== 'undefined' && process.env && process.env.OPENCODE_SERVER_PASSWORD) || c.openCodePassword || ""
-      const un = (typeof process !== 'undefined' && process.env && process.env.OPENCODE_SERVER_USERNAME) || c.openCodeUsername || "opencode"
+      const env = (typeof process !== 'undefined' && process.env) || {}
+      const pw = env.OPENCODE_SERVER_PASSWORD || env.OPENCODE_PASSWORD || c.openCodePassword || ""
+      const un = env.OPENCODE_SERVER_USERNAME || env.OPENCODE_USERNAME || c.openCodeUsername || "opencode"
       const AH = 'Basic ' + btoa(`${un}:${pw}`)
+
+      const { execSync } = await import("node:child_process")
+      const netstatPorts = (): Set<string> => {
+        const set = new Set<string>()
+        try {
+          const out = execSync('netstat -ano -p tcp', { encoding: 'utf8', timeout: 10000 })
+          for (const l of out.split(/\r?\n/)) {
+            if (!/LISTENING/i.test(l)) continue
+            const m = l.match(/(?:127\.0\.0\.1|0\.0\.0\.0|\[::\]):(\d+)\s/)
+            if (m) set.add(m[1])
+          }
+        } catch {}
+        return set
+      }
+      const probe = async (host: string, port: string): Promise<boolean> => {
+        try {
+          const r = await fetch(`http://${host}:${port}/config`, { headers: { Authorization: AH }, signal: AbortSignal.timeout(1500), redirect: 'manual' })
+          return r.ok || r.status === 401 || r.status === 200
+        } catch { return false }
+      }
+      const findPort = async (): Promise<string> => {
+        if (ctx.serverUrl) { const m = String(ctx.serverUrl).match(/:(\d+)/); if (m && await probe('127.0.0.1', m[1])) return m[1] }
+        const cands = netstatPorts()
+        for (const p of cands) if (await probe('127.0.0.1', p)) return p
+        return '4096'
+      }
+      const su0 = ctx.serverUrl && String(ctx.serverUrl)
+      const port = await findPort()
+      const SU = (su0 && /^https?:\/\//.test(su0)) ? su0.replace(/\/$/, '') : `http://127.0.0.1:${port}`, BU = SU.replace(/\/$/, '')
       log(`START serverUrl=${SU} bridge=${c.bridgeWsUrl} appId=${c.appId}`)
-      log(`AUTH user=${un} pw=${pw.substring(0, 8)}... env_pw=${!!(process.env && process.env.OPENCODE_SERVER_PASSWORD)} env_user=${!!(process.env && process.env.OPENCODE_SERVER_USERNAME)}`)
+      log(`AUTH user=${un} pw=${pw.substring(0, 8)}... env_user=${!!env.OPENCODE_SERVER_USERNAME} env_pw=${!!env.OPENCODE_SERVER_PASSWORD} port=${port}`)
       let authMode = 'withAuth'
 
       const US = new Map<string, any>(), PP = new Map<string, any>(), PQ = new Map<string, any>(), PC = new Set<string>()
       let ws: any = null, conn = false, ht: any = null, rt: any = null, ac: AbortController | null = null
-      let reconnectAttempts = 0, maxReconnectAttempts = 50, baseReconnectDelay = 1000, maxReconnectDelay = 30000
+      let reconnectAttempts = 0, baseReconnectDelay = 1000, maxReconnectDelay = 180000
 
       const sj = (d: any) => { if (!ws || !conn) { log(`sj BLOCKED: ws=${!!ws} conn=${conn} type=${d?.type}`); return false }; try { ws.send(JSON.stringify(d)); return true } catch (e: any) { log(`sj ERR: ${e.message} type=${d?.type}`); return false } }
       const sr = (r: string, t: string, ct: string) => { const ok = sj({ type: 'message.send', request_id: r, to: t, content: ct }); log(`> ${t}: ${ct.substring(0, 60)} [${ok?'sent':'FAILED'}]`) }
@@ -112,7 +146,7 @@ export default Plugin.define({
         m.content = ct
         try {
           let us = US.get(uid)
-          if (!us) { try { const r = await fetch(`${BU}/api/session`, { method: 'POST', headers: mkH('application/json'), body: '{}' }); const d = await r.json(); const sid = d.data?.id || d.id; if (!sid) { sr(m.request_id, uid, `OpenCode 创建会话失败: ${JSON.stringify(d).substring(0, 400)}`); return } us = { sid, la: Date.now() }; US.set(uid, us); log(`New session ${uid}: ${sid}`) } catch (e: any) { const em = e?.message || String(e); sr(m.request_id, uid, `OpenCode 创建会话异常: ${em}`); return } }
+          if (!us) { try { const mdl = c.sessionModel || { id: 'big-pickle', providerID: 'opencode', variant: 'default' }; const r = await fetch(`${BU}/api/session`, { method: 'POST', headers: mkH('application/json'), body: JSON.stringify({ model: mdl }) }); const d = await r.json(); const sid = d.data?.id || d.id; if (!sid) { sr(m.request_id, uid, `OpenCode 创建会话失败: ${JSON.stringify(d).substring(0, 400)}`); return } us = { sid, la: Date.now() }; US.set(uid, us); log(`New session ${uid}: ${sid} model=${mdl.id}/${mdl.providerID}`) } catch (e: any) { const em = e?.message || String(e); sr(m.request_id, uid, `OpenCode 创建会话异常: ${em}`); return } }
           us.la = Date.now()
           const sid = us.sid
           let baseCount = 0
@@ -299,13 +333,9 @@ export default Plugin.define({
       }
 
       const scheduleReconnect = () => {
-        if (reconnectAttempts >= maxReconnectAttempts) {
-          log(`WS: max reconnect attempts (${maxReconnectAttempts}) reached, giving up`)
-          return
-        }
         const delay = Math.min(baseReconnectDelay * Math.pow(2, reconnectAttempts), maxReconnectDelay)
         reconnectAttempts++
-        log(`WS: reconnecting in ${delay}ms (attempt ${reconnectAttempts}/${maxReconnectAttempts})`)
+        log(`WS: reconnecting in ${delay}ms (attempt ${reconnectAttempts})`)
         rt = setTimeout(() => { rt = null; go() }, delay)
       }
 
@@ -347,7 +377,8 @@ export default Plugin.define({
       go(); doSSE()
       return async () => {
         log('CLEANUP')
-        reconnectAttempts = maxReconnectAttempts
+        G[GK] = false
+        reconnectAttempts = 0
         if (ht) clearInterval(ht)
         if (rt) clearTimeout(rt)
         ac?.abort()
