@@ -66,7 +66,18 @@ export default {
       const cp = join(pluginDir, 'ilink-bridge-plugin.json')
       let c: any = {}; try { if (existsSync(cp)) c = JSON.parse(readFileSync(cp, 'utf-8')) } catch {}
 
-      const SU = String(ctx.serverUrl || 'http://127.0.0.1:4096'), BU = SU.replace(/\/$/, '')
+      // Discover the live OpenCode server URL from oc-manager's service state first:
+      // the port is dynamic and the plugin json can go stale after a restart.
+      let svcUrl = ''
+      for (const sf of [join(cfgDir, '..', 'state', 'opencode', 'service.json'), join(cfgDir, 'service.json')]) {
+        try {
+          if (!existsSync(sf)) continue
+          const sj2 = JSON.parse(readFileSync(sf, 'utf-8'))
+          const u = sj2.url || (sj2.hostname && sj2.port ? `http://${sj2.hostname}:${sj2.port}` : '')
+          if (u) { svcUrl = String(u).replace(/\/$/, ''); break }
+        } catch {}
+      }
+      const SU = String(svcUrl || ctx.serverUrl || c.openCodeServerUrl || 'http://127.0.0.1:4096'), BU = SU.replace(/\/$/, '')
       let pw = (typeof process !== 'undefined' && process.env && process.env.OPENCODE_SERVER_PASSWORD) || c.openCodePassword || ""
       const un = (typeof process !== 'undefined' && process.env && process.env.OPENCODE_SERVER_USERNAME) || c.openCodeUsername || "opencode"
       let AH = 'Basic ' + btoa(`${un}:${pw}`)
@@ -77,10 +88,11 @@ export default {
       let authMode = 'withAuth'
 
       const US = new Map<string, any>(), PP = new Map<string, any>(), PQ = new Map<string, any>(), PC = new Set<string>(), PN = new Set<string>()
-      // uid -> sid: one-off watch target set by "/session <sid> <content>" (temporary reply without rebinding).
-      // Cleared by the next non-/session message, so the watcher goes back to the bound session.
-      const wtTemp = new Map<string, string>()
       const SHOWN = new Map<string, string>()   // uid -> the permission id currently pushed to WeChat
+      // uid -> the exact recent-session list shown by "/session list".
+      // Numeric /session commands reuse this list so index 1 keeps pointing at the same session.
+      const sessionListCache = new Map<string, { at: number; sessions: any[] }>()
+      const SESSION_LIST_TTL = 10 * 60 * 1000
       const USF = join(cfgDir, 'logs', 'ilink-bridge-sessions.json')
       const USF_OLD = join(pluginDir, 'ilink-bridge-sessions.json')
       const loadUS = () => {
@@ -103,7 +115,40 @@ export default {
       let reconnectAttempts = 0, maxReconnectAttempts = 50, baseReconnectDelay = 1000, maxReconnectDelay = 30000
 
       const sj = (d: any) => { if (!ws || !conn) { log(`sj BLOCKED: ws=${!!ws} conn=${conn} type=${d?.type}`); return false }; try { ws.send(JSON.stringify(d)); return true } catch (e: any) { log(`sj ERR: ${e.message} type=${d?.type}`); return false } }
+      // One place remembers which files already reached WeChat, so the watcher and the
+      // request-poll loop can never ship the same attachment twice.
+      const sentFiles = new Set<string>()
       const sr = (r: string, t: string, ct: string) => { const ok = sj({ type: 'message.send', request_id: r, to: t, content: ct }); log(`> ${t}: ${ct.substring(0, 60)} [${ok?'sent':'FAILED'}]`) }
+      // Shared file sender. The always-on watcher used to strip `#path#` markers without
+      // uploading anything, so files produced in a turn forwarded by the watcher were lost.
+      const FILE_MIMES: Record<string, string> = { txt: 'text/plain', log: 'text/plain', pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp', zip: 'application/zip', '7z': 'application/x-7z-compressed', rar: 'application/vnd.rar', gz: 'application/gzip', tar: 'application/x-tar', apk: 'application/vnd.android.package-archive', exe: 'application/vnd.microsoft.portable-executable', json: 'application/json', csv: 'text/csv', md: 'text/markdown', py: 'text/x-python', js: 'text/javascript', ts: 'text/typescript', html: 'text/html', css: 'text/css', xml: 'application/xml', doc: 'application/msword', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', xls: 'application/vnd.ms-excel', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', ppt: 'application/vnd.ms-powerpoint', pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', mp3: 'audio/mpeg', mp4: 'video/mp4', wav: 'audio/wav' }
+      const sendFileMsg = (r: string, t: string, fp: string): boolean => {
+        try {
+          const key = fp.replace(/\\/g, '/').toLowerCase()
+          if (sentFiles.has(key)) { log(`Send skip (already sent): ${fp}`); return false }
+          const stt = statSync(fp)
+          if (!stt.isFile()) { log(`Send skip (not a file): ${fp}`); return false }
+          if (stt.size > 48 * 1024 * 1024) { log(`Send skip (too big ${stt.size}): ${fp}`); return false }
+          const buf = readFileSync(fp)
+          const fn = fp.split(/[/\\]/).pop() || 'file'
+          const ext = (fn.split('.').pop() || '').toLowerCase()
+          const mt = FILE_MIMES[ext] || 'application/octet-stream'
+          log(`Sending file to bridge: ${fn} size=${buf.length} mime=${mt}`)
+          const ok = sj({ type: 'file.send', request_id: r, to: t, file_data: buf.toString('base64'), file_name: fn, mime_type: mt })
+          log(`File send result: ${ok ? 'OK' : 'FAILED'}`)
+          if (ok) sentFiles.add(key)
+          return ok
+        } catch (e: any) { log(`Read file error: ${fp} ${e.message}`); return false }
+      }
+      const fileMarkersIn = (txt: string): string[] => {
+        const out: string[] = []
+        for (const mm of txt.matchAll(/#([^#\r\n]{1,400})#/g)) {
+          const p2 = mm[1].trim()
+          if (p2.length < 3) continue
+          try { if (existsSync(p2) && statSync(p2).isFile()) out.push(p2) } catch {}
+        }
+        return out
+      }
       const et = (x: any): string => { if (typeof x === 'string') return x; if (Array.isArray(x)) return x.filter((p: any) => p.type === 'text').map((p: any) => p.text).join(''); return '' }
 
       const TOOLZH: Record<string, string> = { shell: '终端命令', bash: '终端命令', edit: '修改文件', write: '写文件', read: '读取文件', patch: '打补丁', webfetch: '联网抓取', websearch: '联网搜索', task: '子任务', external_directory: '访问工作目录之外', doom_loop: '反复调用同一工具' }
@@ -378,7 +423,7 @@ export default {
           const oldMp = US.get(uid)?.mp
           for (const [k, v] of [...PP.entries()]) { if (v.u === uid) { PP.delete(k); if (oldSid && v.sid === oldSid) PC.add(k) } }
           for (const [k, v] of [...PQ.entries()]) { if (v.u === uid) PQ.delete(k) }
-          US.delete(uid); saveUS()
+          US.delete(uid); saveUS(); sessionListCache.delete(uid)
           try {
             const r = await fetch(`${BU}/api/session`, { method: 'POST', headers: mkH('application/json'), body: '{}' })
             const d = await r.json(); const nsid = d.data?.id || d.id
@@ -442,12 +487,12 @@ export default {
           return
         }
         // leaving the temp-watch state: any non-/session message (prompt or other command) means the user is back on the bound session
-        if (!ct.startsWith('/session') && wtTemp.has(uid)) { wtTemp.delete(uid); log(`WT temp cleared for ${uid}: back to bound session`) }
         if (ct === '/session' || ct.startsWith('/session ') || ct === '/sessions' || ct.startsWith('/sessions ')) {
-          // /session          -> show the session this user is currently bound to
-          // /session list     -> recent sessions, current one marked
-          // /session <sid> <content> -> one-off reply to that session, WITHOUT rebinding (watcher temporarily follows it)
-          // /session <sid>    -> rebind the user to that session (prefix match tolerated)
+          // /session              -> show the session this user is currently bound to
+          // /session list         -> recent 10 sessions, numbered 0-9, current one marked
+          // /session <NO.>        -> rebind by the number from /session list
+          // /session <sid> <content> -> one-off reply to that session, WITHOUT rebinding
+          // /session <sid>        -> rebind the user to that session (prefix match tolerated)
           const rest = ct.replace(/^\/sessions?\s*/, '').trim()
           const arg = rest.split(/\s+/)[0] || ''
           const content = rest.length > arg.length ? rest.slice(arg.length).trim() : ''
@@ -459,22 +504,39 @@ export default {
               let title = '', mdl = ''
               const vr = await fetch(`${BU}/api/session/${encodeURIComponent(cur2.sid)}`, { headers: mkH() })
               if (vr.ok) { const vj = await vr.json(); const vs = vj.data || vj; title = vs.title || ''; const vm = vs.model; if (vm) mdl = `${vm.providerID || ''}/${vm.id || vm.modelID || ''}` }
-              sr(m.request_id, uid, `当前会话: ${cur2.sid}${title ? `\n标题: ${title}` : ''}${mdl ? `\n模型: ${mdl}` : ''}\n用法: /session <sid> 切换, /session list 列出最近会话, /session <sid> <内容> 临时回复指定会话`)
+              sr(m.request_id, uid, `当前会话: ${cur2.sid}${title ? `\n标题: ${title}` : ''}${mdl ? `\n模型: ${mdl}` : ''}\n用法: /session <0-9> 或 /session <sid> 切换, /session list 列出最近会话, /session <0-9/sid> <内容> 临时回复指定会话`)
               return
             }
             if (arg.toLowerCase() === 'list') {
               const lr = await fetch(`${BU}/api/session?limit=10`, { headers: mkH() })
               if (!lr.ok) { sr(m.request_id, uid, `获取会话列表失败 HTTP ${lr.status}`); return }
-              const lj = await lr.json(); const ls = lj.data || lj
+              const lj = await lr.json(); const ls = (Array.isArray(lj.data || lj) ? (lj.data || lj) : []).slice(0, 10)
+              sessionListCache.set(uid, { at: Date.now(), sessions: ls })
               const curSid = US.get(uid)?.sid
-              const lines = (Array.isArray(ls) ? ls : []).slice(0, 10).map((x: any) => `${x.id === curSid ? '▶' : '·'} ${x.id}${x.title ? ' | ' + String(x.title).replace(/\s+/g, ' ').substring(0, 44) : ''}${x.time?.updated ? '  ' + dts(x.time.updated) : ''}`)
-              sr(m.request_id, uid, `最近会话(▶=当前):\n${lines.join('\n') || '(空)'}\n切换: /session <sid>`)
+              const lines = ls.map((x: any, i: number) => `${i}. ${x.id === curSid ? '▶' : '·'} ${x.id}${x.title ? ' | ' + String(x.title).replace(/\s+/g, ' ').substring(0, 44) : ''}${x.time?.updated ? '  ' + dts(x.time.updated) : ''}`)
+              sr(m.request_id, uid, `最近会话(0-9，▶=当前):\n${lines.join('\n') || '(空)'}\n切换: /session <0-9>（按上方序号）或 /session <sid>`)
               return
             }
             // resolve a session name: exact id first, then a unique-prefix lookup (sids are long, users paste fragments).
             // undefined = not found; {sid:'',vs:null} = ambiguous (hint already sent)
             const probe = async (s: string) => { const vr = await fetch(`${BU}/api/session/${encodeURIComponent(s)}`, { headers: mkH() }); if (vr.ok) { const vj = await vr.json(); return vj.data || vj } return null }
             const resolve = async (name: string): Promise<{ sid: string; vs: any } | undefined> => {
+              // A single digit is a list index, not a session-id prefix.
+              // Prefer the exact list shown to this user; refresh it when missing or stale.
+              if (/^[0-9]$/.test(name)) {
+                const cached = sessionListCache.get(uid)
+                let sessions: any[] | null = cached && Date.now() - cached.at <= SESSION_LIST_TTL ? cached.sessions : null
+                if (!sessions) {
+                  const lr = await fetch(`${BU}/api/session?limit=10`, { headers: mkH() })
+                  if (lr.ok) {
+                    const lj = await lr.json(); sessions = (Array.isArray(lj.data || lj) ? (lj.data || lj) : []).slice(0, 10)
+                    sessionListCache.set(uid, { at: Date.now(), sessions })
+                  }
+                }
+                const picked = sessions ? sessions[Number(name)] : null
+                if (!picked || !picked.id) { sr(m.request_id, uid, `序号不存在: ${name}\n用 /session list 查看最近会话`); return { sid: '', vs: null } }
+                return { sid: picked.id, vs: picked }
+              }
               let sid2 = name, vs: any = await probe(sid2)
               if (!vs) {
                 const lr = await fetch(`${BU}/api/session?limit=200`, { headers: mkH() })
@@ -497,9 +559,8 @@ export default {
               try {
                 const pr = await fetch(`${BU}/api/session/${encodeURIComponent(rs.sid)}/prompt`, { method: 'POST', headers: mkH('application/json'), body: JSON.stringify({ text: content, delivery: 'queue' }) })
                 if (!pr.ok && pr.status !== 204) { sr(m.request_id, uid, `临时回复失败 HTTP ${pr.status}: ${(await pr.text()).substring(0, 200)}`); return }
-                wtTemp.set(uid, rs.sid)
                 log(`/session temp ${uid}: -> ${rs.sid} (${content.substring(0, 60)})`)
-                sr(m.request_id, uid, `已临时回复到 ${rs.sid}${rs.vs?.title ? `\n标题: ${rs.vs.title}` : ''}\n该会话的回复会直接转发到这里；发一条普通消息(或 /session 切换)即恢复盯主会话`)
+                sr(m.request_id, uid, `已临时回复到 ${rs.sid}${rs.vs?.title ? `\n标题: ${rs.vs.title}` : ''}\n该会话的最终结果会转发到这里`)
               } catch (e: any) { sr(m.request_id, uid, `临时回复异常: ${e?.message || e}`) }
               return
             }
@@ -508,7 +569,6 @@ export default {
             if (rs === undefined) { sr(m.request_id, uid, `会话不存在: ${arg}\n用 /session list 查看最近会话`); return }
             if (!rs.sid) return
             const sid2 = rs.sid, vs: any = rs.vs
-            wtTemp.delete(uid)
             const oldSid2 = US.get(uid)?.sid
             if (oldSid2 && oldSid2 !== sid2) {
               // leaving the old session behind: its pending permission prompts are stale for us now
@@ -522,7 +582,7 @@ export default {
           } catch (e: any) { sr(m.request_id, uid, `会话操作异常: ${e?.message || e}`) }
           return
         }
-        if (ct === '/help') { sr(m.request_id, uid, '可用命令:\n/new - 开新会话(/new 问题 直接带问题开新会话)\n/model - 列出模型\n/model <id> - 切换模型(如 /model all-ds4)\n/session - 查看当前会话\n/session list - 列出最近会话\n/session <sid> - 切换到指定会话(sid 可只写前缀)\n/session <sid> <内容> - 临时给指定会话发内容(不改绑定，回复转发到这里)\n/help - 帮助\n其他 /xxx 命令自动交给 opencode 后端执行(如 /init /review /goal)'); return }
+        if (ct === '/help') { sr(m.request_id, uid, '可用命令:\n/new - 开新会话(/new 问题 直接带问题开新会话)\n/model - 列出模型\n/model <id> - 切换模型(如 /model all-ds4)\n/session - 查看当前会话\n/session list - 列出最近 10 个会话并编号 0-9\n/session <0-9> - 按列表序号切换会话\n/session <sid> - 按完整 sid 或前缀切换会话\n/session <0-9/sid> <内容> - 临时给指定会话发内容(不改绑定，回复转发到这里)\n/help - 帮助\n结果模式: 每轮只转发最终结果一条, 中间过程不发送; 所有活动会话的结果都会推送; 你的回复只进入当前绑定会话; 重启漏掉的结果会自动补发\n其他 /xxx 命令自动交给 opencode 后端执行(如 /init /review /goal)'); return }
         const cmdName = ct.startsWith('/') ? ct.slice(1).split(/\s/)[0] : ''
         try {
           let us = US.get(uid)
@@ -571,10 +631,10 @@ export default {
           // must stand down (wtBusy) until the loop exits so nothing is sent twice.
           wtBusy = true
           const pollInterval = 2500, maxPolls = 1440
-          // A single turn is multi-step: reasoning -> tool -> text -> tool -> text ... The bridge must
-          // forward EVERY assistant text step (reasoning stays hidden) and keep polling until the
-          // separate `idle` message says the turn is over. Sending only the last text (and stopping
-          // there) is why WeChat used to get one short line and nothing when the work finished.
+          // A single turn is multi-step: reasoning -> tool -> text -> tool -> text ... Keep polling
+          // until the separate `idle` message says the turn is over, but deliver ONLY the turn's
+          // final text in ONE message (2026-12-06: user asked for results, not step-by-step
+          // process). The ack + heartbeats below cover the "is it still working?" feedback.
           let fileParts: any[] = [], finished = false, sentAny = false, sentCount = 0, lastText = ''
           let allText = ''
           let lastAsst: any[] = []
@@ -653,9 +713,7 @@ export default {
                 if (txt === lastText) { log(`Poll ${i+1}: skip duplicate text`); continue }
                 lastText = txt; sentAny = true; sentCount++
                 allText += txt + '\n'
-                const shown = stripFileMarkers(txt)
-                log(`Poll ${i+1}: forward text #${sentCount} (${txt.length} chars)`)
-                if (shown.trim()) sr(`${m.request_id}_${sentCount}`, uid, shown)
+                log(`Poll ${i+1}: captured text #${sentCount} (${txt.length} chars, delivered on idle)`)
               }
               if (idle && idle.outcome === 'failed') {
                 const ie = idle.error
@@ -677,17 +735,21 @@ export default {
               }
             } catch (e: any) { log(`Poll ${i+1} err: ${e.message}`) }
           }
-          // last-message flush: the final step may never get time.completed on some providers
+          // final-only delivery: ONE message with the turn's last assistant text (the
+          // flush also covers a final step that never got time.completed on some providers)
+          let finalSent = false
           for (const a3 of lastAsst) {
             if (!a3 || sentAsst.has(a3.id)) continue
             const txt = (Array.isArray(a3.content) ? a3.content : []).filter((p: any) => p.type === 'text' && p.text).map((p: any) => p.text).join('').trim()
-            if (!txt || txt === lastText) { sentAsst.add(a3.id); continue }
-            sentAsst.add(a3.id); lastText = txt; sentAny = true; sentCount++
-            allText += txt + '\n'
-            const shown3 = stripFileMarkers(txt)
-            log(`final flush: forward text #${sentCount} (${txt.length} chars)`)
-            if (shown3.trim()) sr(`${m.request_id}_${sentCount}`, uid, shown3)
+            if (!txt) { sentAsst.add(a3.id); continue }
+            sentAsst.add(a3.id)
+            if (txt !== lastText) { lastText = txt; sentAny = true; allText += txt + '\n' }
           }
+          if (lastText) {
+            const shownF = stripFileMarkers(lastText)
+            if (shownF.trim()) { finalSent = true; log(`final: forward last text (${lastText.length} chars)`); sr(`${m.request_id}_fin`, uid, shownF) }
+          }
+          wtSave(true)
           if (!finished) {
             wtBusy = false
             // Distinguish "waiting for a human" from "model produced nothing": a pending permission
@@ -706,8 +768,14 @@ export default {
                 }
               }
             } catch {}
-            sr(`${m.request_id}_to`, uid, waitMsg || (sentAny ? '（处理超时，本轮已发送的内容见上）' : 'OpenCode 未返回内容（处理超时或模型无输出）'))
+            if (!finalSent) {
+              const shownT = stripFileMarkers(lastText)
+              if (shownT.trim()) { finalSent = true; sr(`${m.request_id}_fto`, uid, shownT) }
+            }
+            if (waitMsg) sr(`${m.request_id}_to`, uid, waitMsg)
+            else if (!finalSent) sr(`${m.request_id}_to`, uid, 'OpenCode 未返回内容（处理超时或模型无输出）')
             log(`Polling timeout after ${maxPolls * pollInterval / 1000}s (sent=${sentCount})`)
+            wtSave(true)
             return
           }
           // ---- outgoing files ---------------------------------------------------------------
@@ -718,22 +786,8 @@ export default {
           //      used `filePath` - both are accepted)
           //   3) tool output attachments (Tool.FileContent parts, collected into fileParts)
           const sendFileByPath = async (fp2: string): Promise<boolean> => {
-            try {
-              let stt: any = null
-              try { stt = statSync(fp2) } catch { log(`Send skip (stat failed): ${fp2}`); return false }
-              if (!stt || !stt.isFile()) { log(`Send skip (not a file): ${fp2}`); return false }
-              if (stt.size > 48 * 1024 * 1024) { sr(`${m.request_id}_big`, uid, `文件过大未发送（${Math.round(stt.size / 1048576)}MB > 48MB）\n${fp2}`); log(`Send skip (too big ${stt.size}): ${fp2}`); return false }
-              const buf = readFileSync(fp2)
-              const b64 = buf.toString('base64')
-              const fn = fp2.split(/[/\\]/).pop() || 'file'
-              const ext = fn.split('.').pop()?.toLowerCase() || ''
-              const mimes: Record<string, string> = { txt: 'text/plain', pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp', zip: 'application/zip', '7z': 'application/x-7z-compressed', rar: 'application/vnd.rar', gz: 'application/gzip', tar: 'application/x-tar', apk: 'application/vnd.android.package-archive', exe: 'application/vnd.microsoft.portable-executable', json: 'application/json', csv: 'text/csv', md: 'text/markdown', py: 'text/x-python', js: 'text/javascript', ts: 'text/typescript', html: 'text/html', css: 'text/css', xml: 'application/xml', doc: 'application/msword', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', xls: 'application/vnd.ms-excel', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', ppt: 'application/vnd.ms-powerpoint', pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', mp3: 'audio/mpeg', mp4: 'video/mp4', wav: 'audio/wav' }
-              const mt = mimes[ext] || 'application/octet-stream'
-              log(`Sending file to bridge: ${fn} size=${buf.length} mime=${mt}`)
-              const fileOk = sj({ type: 'file.send', request_id: `f_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, to: uid, file_data: b64, file_name: fn, mime_type: mt })
-              log(`File send result: ${fileOk ? 'OK' : 'FAILED (ws=' + !!ws + ' conn=' + conn + ')'}`)
-              return !!fileOk
-            } catch (e: any) { log(`Read file error: ${fp2} ${e.message}`); return false }
+            try { const stt = statSync(fp2); if (stt.size > 48 * 1024 * 1024) sr(`${m.request_id}_big`, uid, `文件过大未发送（${Math.round(stt.size / 1048576)}MB > 48MB）\n${fp2}`) } catch {}
+            return sendFileMsg(`f_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, uid, fp2)
           }
           const sentPaths = new Set<string>()
           const trySendFile = async (fp2: string): Promise<boolean> => {
@@ -776,9 +830,9 @@ export default {
               try { if (existsSync(filePath)) await trySendFile(filePath); else log(`File-send fallback: not found: ${filePath}`) } catch {}
             }
           }
-          if (!sentAny) {
-            // Nothing was forwarded this turn (pure tool work, or reasoning only): say so instead
-            // of leaving the user waiting on silence.
+          if (!finalSent) {
+            // Nothing textual was delivered (pure tool work, whitespace-only or reasoning-only
+            // steps): say so instead of leaving the user waiting on silence.
             sr(m.request_id, uid, fileParts.length > 0 ? '（文件见下方）' : '✅ 已完成（本轮没有文本输出）')
           }
           for (const fp of fileParts) {
@@ -918,16 +972,16 @@ export default {
         } catch (e: any) { log(`SSE init err: ${e.message}`) }
       }
 
-      // ---- always-on WeChat mirror (watcher) ------------------------------------------------
-      // Turns driven from the local OpenCode TUI never pass through hmsg(), so the
-      // per-turn poll loop never runs for them and WeChat stays silent while the
-      // session is producing output (2026-11-11: hours of bridge maintenance work
-      // never reached WeChat for exactly this reason). This watcher watches every
-      // bound session and mirrors assistant output to the bound user, no matter
-      // what triggered the turn. Dedup against the per-turn loop is via the
-      // SHARED wtTextSeen/wtToolSeen sets (both loops check-before-send); while a
-      // WeChat-triggered turn is inside hmsg()'s poll loop, wtBusy stands the
-      // watcher down entirely.
+      // ---- multi-session mirror (watcher) ------------------------------------------------
+      // 2026-12-06 v2: results from EVERY active session (GUI- or WeChat-triggered) are
+      // mirrored to all bound users - the user runs several sessions in parallel and wants
+      // each turn's final result on WeChat. Replies from WeChat go ONLY to the session the
+      // user last bound (/session), and switching sessions never re-pushes history: the
+      // watch set comes from the server's session list (time.updated within 24h + all
+      // bound sids, refreshed every 30s), and delivered ids are persisted per session
+      // (ilink-bridge-seen.json) so a restart delivers only what was truly missed.
+      // Digest: per turn ONE message carrying ONLY the turn's final text (process dropped
+      // per user request); a long quiet turn gets a liveness ping every 20 min.
       //
       // QUOTA (2026-11-11, empirical): the iLink server enforces an hourly
       // proactive-message quota per user (~7-8: /session reply + 6 watcher lines
@@ -935,10 +989,9 @@ export default {
       // for minutes; yesterday 10-in-40s then -2; three hours later a single send
       // went through again). A live per-step stream would blow that in minutes,
       // so the watcher runs in DIGEST mode: per turn it buffers new tool-progress
-      // lines (max 6, then a "+N more" counter) and every completed assistant
-      // text, then sends them as ONE combined message when the turn goes idle,
-      // or every 10 minutes / 3500 chars if the turn runs long. Worst case ~6
-      // messages per hour, inside the quota. The connector-side park queue
+      // lines (max 6, then a "+N more" counter; only when wtToolLines>0) and sends ONE
+      // message when the turn goes idle carrying ONLY the turn's final text. The
+      // connector-side park queue
       // (bridge server ilink connector) additionally retries any send that still hits
       // the wall instead of dropping it.
       let wtBusy = false
@@ -947,29 +1000,93 @@ export default {
       let wtTicks = 0
       const wtTextSeen = new Map<string, Set<string>>()
       const wtToolSeen = new Map<string, Set<string>>()
-      const wtSt = new Map<string, { lastText: string; buf: string[]; bufAt: number; pl: number; extra: number; n: number; flushed: number }>()
+      const wtSt = new Map<string, { lastText: string; txts: string[]; open: boolean; turnAt: number; lastPing: number; buf: string[]; bufAt: number; pl: number; extra: number; n: number; flushed: number; files: string[] }>()
       const wtSetOf = (mp: Map<string, Set<string>>, s: string) => { let v = mp.get(s); if (!v) { v = new Set(); mp.set(s, v) } return v }
       const wtPush = (st: any, line: string) => { if (st.buf.length === 0) st.bufAt = Date.now(); st.buf.push(line) }
-      const wtFlush = (uid: string, st: any) => {
-        if (!st.buf.length) return
+      const wtFlush = (uids: string[], st: any) => {
+        if (!st.buf.length || !uids.length) return
         const body = st.buf.join('\n')
         st.buf = []
         st.bufAt = Date.now()
         st.flushed++
-        log(`WT: flush digest #${st.flushed} (${body.length} chars, texts=${st.n}, prog=${st.pl}) to ${uid}`)
-        sr(`wt_d${Date.now()}_${st.flushed}`, uid, body)
+        log(`WT: flush digest #${st.flushed} (${body.length} chars, texts=${st.n}, prog=${st.pl}) -> ${uids.length} user(s)`)
+        uids.forEach((u, i) => sr(`wt_d${Date.now()}_${st.flushed}_${i}`, u, body))
+        // Ship the `#C:\abs\path#` markers collected from this turn's assistant text as real
+        // attachments. Without this, a turn forwarded by the always-on watcher dropped its
+        // files: the watcher stripped the markers but never uploaded anything.
+        const files = st.files as string[]
+        st.files = []
+        for (const fp of files) {
+          for (const u of uids) sendFileMsg(`wt_f_${Date.now()}_${st.flushed}_${Math.random().toString(36).slice(2, 6)}`, u, fp)
+        }
       }
+      // ---- delivered-marker persistence + catch-up -----------------------------------------
+      // wtTextSeen lives in memory only, so every restart / redeploy re-seeded every watched
+      // session and silently swallowed anything that completed while the plugin was down
+      // (2026-12-06: a finished "已改完并验证" result never reached WeChat for this reason).
+      // The delivered ids are persisted per session; on (re)watch the newest COMPLETED turn
+      // (idle 10min..24h old, never seen) stays unseeded so the next tick digests its final
+      // text as a catch-up. <10min: assume the running poll loop just delivered it (re-sending
+      // would duplicate right after a redeploy restart); >24h: stale, not worth a ping.
+      const WSF = join(cfgDir, 'logs', 'ilink-bridge-seen.json')
+      const wtSeenAt = new Map<string, number>()
+      let wtSavePend = false, wtSaveAt = 0
+      const wtSave = (force = false) => {
+        if (!force && Date.now() - wtSaveAt < 30000) { wtSavePend = true; return }
+        try {
+          const keep = new Set<string>()
+          for (const v of US.values()) if (v?.sid) keep.add(v.sid)
+          for (const sid of wtWatchList) keep.add(sid)
+          const o: any = {}
+          for (const [sid, set] of wtTextSeen.entries()) {
+            const at = wtSeenAt.get(sid) || Date.now()
+            if (!keep.has(sid) && at < Date.now() - 7 * 24 * 3600 * 1000) continue
+            o[sid] = { ids: [...set].slice(-200), at }
+          }
+          writeFileSync(WSF, JSON.stringify(o))
+          wtSaveAt = Date.now(); wtSavePend = false
+        } catch {}
+      }
+      const wtLoadSeen = (s: string) => {
+        try {
+          if (!existsSync(WSF)) return
+          const j = JSON.parse(readFileSync(WSF, 'utf-8')) || {}
+          const e = j[s]
+          if (e && Array.isArray(e.ids)) { const t2 = wtSetOf(wtTextSeen, s); for (const id of e.ids) t2.add(id); wtSeenAt.set(s, Number(e.at) || 0) }
+        } catch {}
+      }
+      // Seed a session on first watch: history already delivered (persisted ids) stays seen;
+      // the newest COMPLETED turn (idle 10min..24h old, never seen) stays unseen so the next
+      // tick delivers its final text as catch-up - that covers results finished while the
+      // plugin was down/restarting. <10min: assume the running poll loop just delivered it
+      // (re-sending would duplicate right after a redeploy restart); >24h: stale, skip.
       const wtSync = async (s: string) => {
         try {
+          wtLoadSeen(s)
           const lr = await fetch(`${BU}/api/session/${encodeURIComponent(s)}/message?limit=40&order=desc`, { headers: mkH() })
           if (!lr.ok) return
           const lj = await lr.json()
           const arr: any[] = Array.isArray(lj.data) ? lj.data : (Array.isArray(lj) ? lj : [])
           const ts = wtSetOf(wtTextSeen, s), ls = wtSetOf(wtToolSeen, s)
+          const iIdle = arr.findIndex((x: any) => x?.type === 'idle')   // list is desc: first idle = newest completed turn
+          const iCr = iIdle >= 0 ? (arr[iIdle].time?.created || 0) : 0
+          const recover = iIdle >= 0 && iCr <= Date.now() - 10 * 60 * 1000 && iCr > Date.now() - 24 * 3600 * 1000
+          // recovered turn spans the idle (newest) down to its user message (or the previous idle)
+          let bound = arr.length - 1
+          if (recover) {
+            for (let k = iIdle + 1; k < arr.length; k++) {
+              const t2 = arr[k]?.type
+              if (t2 === 'user') { bound = k; break }
+              if (t2 === 'idle') { bound = k - 1; break }
+            }
+            log(`WT seed ${String(s).substring(0, 14)}: recovering turn idle@${new Date(iCr).toISOString()} (${bound + 1} msgs left unseen)`)
+          }
           let newestAsst: any = null
-          for (const m0 of arr) if (m0?.type === 'assistant') { newestAsst = m0; break }   // list is desc: first assistant = newest
-          for (const m0 of arr) {
+          for (const m0 of arr) if (m0?.type === 'assistant') { newestAsst = m0; break }   // first assistant = newest
+          for (let k = 0; k < arr.length; k++) {
+            const m0 = arr[k]
             if (!m0?.id) continue
+            if (recover && k <= bound) continue   // inside the recovered turn: stay unseen for the tick loop
             if (m0.type === 'assistant' && newestAsst && m0.id === newestAsst.id && !m0.time?.completed) continue   // newest assistant still open: text parts may not have arrived yet, leave unseen for the tick loop
             ts.add(m0.id)
             if (m0.type === 'assistant' && Array.isArray(m0.content)) {
@@ -981,29 +1098,57 @@ export default {
           }
         } catch {}
       }
+      // watch set: sessions updated within 24h + all bound sids, refreshed every 30s
+      const wtWatchList = new Set<string>()
+      let wtWatchAt = 0, wtWatchLast = -1
+      const wtWatchRefresh = async (force = false) => {
+        if (!force && Date.now() - wtWatchAt < 30000) return
+        try {
+          const r = await fetch(`${BU}/api/session?limit=200`, { headers: mkH() })
+          if (!r.ok) return
+          const j = await r.json()
+          const ls: any[] = Array.isArray(j.data) ? j.data : (Array.isArray(j) ? j : [])
+          const cut = Date.now() - 24 * 3600 * 1000
+          const next = new Set<string>()
+          for (const s of ls) if (s?.id && (s?.time?.updated || s?.time?.created || 0) >= cut) next.add(s.id)
+          for (const u of US.values()) if (u?.sid) next.add(u.sid)
+          wtWatchList.clear()
+          for (const sid of next) wtWatchList.add(sid)
+          wtWatchAt = Date.now()
+          if (wtWatchList.size !== wtWatchLast) { log(`WT watch set: ${wtWatchList.size} session(s)`); wtWatchLast = wtWatchList.size }
+        } catch {}
+      }
       const wtTick = async () => {
         if (wtBusy || !conn || !self.alive || US.size === 0) return
         try {
           wtTicks++
+          if (wtSavePend) wtSave(true)
+          await wtWatchRefresh()
+          const uids = [...US.keys()]
           const dbg = wtTicks % 24 === 0
-          if (dbg) log(`WT tick #${wtTicks}: busy=${wtBusy} conn=${conn} alive=${self.alive} us=${US.size} err=${wtErrs}`)
-          for (const [uid, us] of [...US.entries()]) {
-            const s = wtTemp.get(uid) || us?.sid
-            if (!s) continue
-            if (!wtTextSeen.has(s)) { await wtSync(s); log(`WT: watching ${uid} -> ${s}${wtTemp.get(uid) === s ? ' (temp)' : ''}`); continue }
+          if (dbg) log(`WT tick #${wtTicks}: busy=${wtBusy} conn=${conn} alive=${self.alive} us=${US.size} watch=${wtWatchList.size} err=${wtErrs}`)
+          for (const s of wtWatchList) {
+            if (!wtTextSeen.has(s)) { await wtSync(s); log(`WT: watching ${String(s).substring(0, 14)}`); continue }
             const ts = wtSetOf(wtTextSeen, s), ls = wtSetOf(wtToolSeen, s)
             let st = wtSt.get(s)
-            if (!st) { st = { lastText: '', buf: [], bufAt: Date.now(), pl: 0, extra: 0, n: 0, flushed: 0 }; wtSt.set(s, st) }
+            if (!st) { st = { lastText: '', txts: [], open: false, turnAt: 0, lastPing: 0, buf: [], bufAt: Date.now(), pl: 0, extra: 0, n: 0, flushed: 0, files: [] }; wtSt.set(s, st) }
             const lr = await fetch(`${BU}/api/session/${encodeURIComponent(s)}/message?limit=40&order=desc`, { headers: mkH() })
             if (!lr.ok) continue
             const lj = await lr.json()
             const msgs: any[] = Array.isArray(lj.data) ? lj.data : (Array.isArray(lj) ? lj : [])
             const fresh = msgs.filter((x: any) => x && x.id && !ts.has(x.id))
-            if (dbg) log(`WT tick #${wtTicks} ${String(s).substring(0, 14)}: fresh=${fresh.length} buf=${st.buf.length} pl=${st.pl} extra=${st.extra}`)
-            if (!fresh.length) continue
+            if (dbg) log(`WT tick #${wtTicks} ${String(s).substring(0, 14)}: fresh=${fresh.length} buf=${st.buf.length} txts=${st.txts.length} pl=${st.pl} extra=${st.extra} open=${st.open}`)
+            if (!fresh.length) {
+              // quiet tick: a long turn with no new messages still owes a liveness ping
+              if (st.open && Date.now() - Math.max(st.turnAt, st.lastPing) > 1200000) {
+                st.lastPing = Date.now(); st.buf = []; wtPush(st, '⏳ 仍在处理中…'); wtFlush(uids, st)
+              }
+              continue
+            }
             const idle = fresh.find((x: any) => x.type === 'idle') || null
             const asst = fresh.filter((x: any) => x.type === 'assistant').sort((a: any, b: any) => (a.time?.created || 0) - (b.time?.created || 0))
             if (!asst.length && !idle) { for (const f of fresh) ts.add(f.id); continue }
+            if (asst.length && !idle && !st.open) { st.open = true; st.turnAt = Date.now() }
             // tool progress: buffered (max wtToolLines per digest, then a +N counter), sent only with the digest.
             // wtToolLines=0 (default) skips tool lines entirely: digests carry assistant texts only.
             if (wtToolLines > 0) for (const a2 of asst) {
@@ -1034,8 +1179,11 @@ export default {
                 ts.add(a2.id)
                 if (txt !== st.lastText) {
                   st.lastText = txt; st.n++
+                  // Markers are stripped from the chat text, so remember them here: the flush
+                  // needs the raw paths to upload the real attachments.
+                  for (const fp of fileMarkersIn(txt)) if (!st.files.includes(fp)) st.files.push(fp)
                   const shown = txt.replace(/#([^#\r\n]{1,400})#/g, (s0: string, p1: string) => { try { return existsSync(p1.trim()) ? '' : s0 } catch { return s0 } })
-                  if (shown.trim()) wtPush(st, shown)
+                  if (shown.trim()) st.txts.push(shown)   // final-only: kept aside, only the last one is sent on idle
                 }
               } else if (txt && !ready) {
                 notReady.add(a2.id)   // still streaming: re-check next tick
@@ -1046,16 +1194,17 @@ export default {
               }
             }
             for (const f of fresh) if (!notReady.has(f.id)) ts.add(f.id)
-            // flush rules: turn over -> one digest; long turn -> one digest per 10 min / 3500 chars
+            // flush rules: turn over -> ONE digest carrying only the turn's final text
+            // (2026-12-06: user wants results, not the intermediate step texts); a long
+            // quiet turn gets a liveness ping instead of partial digests.
             if (idle) {
               if (st.extra > 0) { wtPush(st, `（+${st.extra} 条工具进度已略）`); st.extra = 0 }
-              wtFlush(uid, st)
-              wtSt.set(s, { lastText: '', buf: [], bufAt: Date.now(), pl: 0, extra: 0, n: 0, flushed: st.flushed })
-            } else if (st.buf.length && (Date.now() - st.bufAt > 600000 || st.buf.join('\n').length > 3500)) {
-              if (st.extra > 0) { wtPush(st, `（+${st.extra} 条工具进度已略）`); st.extra = 0 }
-              wtFlush(uid, st)
-              st.pl = 0   // fresh wtToolLines-line budget per digest; without this every
-                          // tool after the budget degrades to the extra counter
+              const fin = st.txts.length ? st.txts[st.txts.length - 1] : ''
+              if (fin) { st.buf = []; wtPush(st, fin) }
+              else if (!st.buf.length) wtPush(st, '✅ 已完成（无文本输出）')
+              wtFlush(uids, st)
+              wtSt.set(s, { lastText: '', txts: [], open: false, turnAt: 0, lastPing: 0, buf: [], bufAt: Date.now(), pl: 0, extra: 0, n: 0, flushed: st.flushed, files: [] })
+              wtSave()
             }
           }
           wtErrs = 0
